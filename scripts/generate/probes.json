@@ -1,0 +1,12 @@
+{
+  "_comment": "Universal probe-input bank for the characterize meaningfulness gate. Each entry is a PHP expression string evaluated as the input to a chain's isValid(). A diverse spread of types so most chains find >=1 pass and >=1 fail. Rule-specific valid/invalid probes are added at runtime from providers_verified.jsonl; structural wrappers (key/each/all/property) get container-wrapped probes built by combine_chains.php.",
+  "universal": [
+    "0", "1", "-5", "42", "255", "1000000",
+    "3.14", "-0.5", "0.0",
+    "''", "'a'", "'abc'", "'ABC'", "'Hello World'", "'123'", "'test@example.com'", "'2020-01-01'", "'   '", "'a-b c'",
+    "true", "false",
+    "null",
+    "[]", "[1, 2, 3]", "['a' => 1, 'b' => 2]", "['x', 'y']",
+    "new stdClass()", "(object) ['k' => 'v']"
+  ]
+}

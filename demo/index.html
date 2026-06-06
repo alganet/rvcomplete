@@ -1,0 +1,483 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>rvcomplete — Respect/Validation autocomplete</title>
+<style>
+  body { font: 14px/1.5 ui-monospace, monospace; max-width: 820px; margin: 2rem auto; padding: 0 1rem; }
+  h1 { font-size: 1.2rem; }
+  #editor { width: 100%; height: 9rem; padding: .6rem; border: 1px solid #ccc; border-radius: 6px; }
+  #ghost { color: #999; }
+  .ok { color: #2a7; } .bad { color: #c33; }
+  .muted { color: #888; }
+  kbd { background:#eee; border:1px solid #ccc; border-radius:3px; padding:0 4px; }
+
+  /* Loading screen — covers the page until the model is warm and interactive. */
+  #loader { position: fixed; inset: 0; display: flex; flex-direction: column;
+            align-items: center; justify-content: center; gap: .9rem; padding: 1rem;
+            background: #fff; text-align: center; }
+  #loader h1 { font-size: 1.4rem; margin: 0; }
+  #loader .sub { color: #888; max-width: 30rem; }
+  .barwrap { width: min(28rem, 80vw); height: 8px; background: #eee; border-radius: 4px; overflow: hidden; }
+  #bar { height: 100%; width: 0%; background: #2a7; transition: width .15s ease; }
+  #bar.indet { width: 35% !important; animation: slide 1.1s ease-in-out infinite; }
+  @keyframes slide { 0% { margin-left: -35%; } 100% { margin-left: 100%; } }
+  #loadmsg { font-weight: 600; } #loadpct { font-size: .85rem; min-height: 1.2em; }
+
+  /* App — hidden until ready. */
+  #app { display: none; }
+  #app.ready { display: block; }
+
+  /* Completion options list. Arrow keys move the selection; Tab takes the selected one. */
+  #options { margin-top: .7rem; display: flex; flex-direction: column; gap: 3px; }
+  .opt { display: flex; align-items: center; gap: .55rem; padding: .2rem .5rem;
+         border-radius: 5px; color: #777; cursor: pointer; }
+  .opt.sel { background: #eef8f1; color: #136b3d; font-weight: 600; }
+  .opt .rank { width: 1.1rem; color: #aaa; font-size: .8rem; text-align: right; }
+  .opt.sel .rank { color: #2a7; }
+  .opt .name { font-family: ui-monospace, monospace; }
+  .opt .tab { font-size: .7rem; background: #2a7; color: #fff; border-radius: 3px;
+              padding: 0 5px; margin-left: auto; }
+  #opts-hint { color: #999; font-size: .8rem; margin: .5rem 0 .1rem; min-height: 1.1em; }
+</style>
+</head>
+<body>
+  <div id="loader">
+    <h1>rvcomplete</h1>
+    <div class="sub">FIM autocomplete for <code>Respect/Validation</code>, running entirely in your browser.</div>
+    <div class="barwrap"><div id="bar"></div></div>
+    <div id="loadmsg">starting…</div>
+    <div id="loadpct" class="muted"></div>
+  </div>
+
+  <div id="app">
+    <h1>rvcomplete</h1>
+    <p>FIM autocomplete for <code>Respect/Validation</code> (v3.1), in-browser via transformers.js + ONNX Runtime Web (WebGPU, WASM fallback). Type a chain; the model ranks the valid next validators. Use <kbd>↑</kbd>/<kbd>↓</kbd> to pick one and <kbd>Tab</kbd> to accept it. It's fill-in-the-middle, so you can also click into an existing <code>-&gt;</code> mid-chain and insert a node there.</p>
+    <textarea id="editor" spellcheck="false">v::stringType()-&gt;</textarea>
+    <pre id="out"></pre>
+    <div id="opts-hint"></div>
+    <div id="options"></div>
+  </div>
+
+<script type="module">
+import { AutoModelForCausalLM, AutoTokenizer, Tensor, env }
+  from 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3';
+
+// Where the exported model bundle lives (see scripts/export/export_onnx.py).
+//   - dev (localhost): the local ./model5 dir, served over HTTP next to this page.
+//   - published (GitHub Pages): the Hugging Face Hub repo, fetched via transformers.js'
+//     native Hub loading (CORS + CDN). Keeps the 424 MB weights out of the repo/Pages.
+const LOCAL = location.hostname === 'localhost' || location.hostname === '127.0.0.1';
+const MODEL_ID = LOCAL ? 'model5' : 'alganet/rvcomplete';
+// In the browser allowLocalModels defaults to false; for dev enable it (and point
+// localModelPath at the page dir). For the Hub, allowRemoteModels + the default
+// remoteHost (https://huggingface.co/) resolve `from_pretrained(MODEL_ID)` directly.
+env.allowLocalModels = LOCAL;
+env.allowRemoteModels = !LOCAL;
+if (LOCAL) env.localModelPath = './';
+// The model bundle is stable, so cache it (fast reloads). The vocab is fetched
+// with cache:'no-store' below so config/vocab edits still take effect immediately.
+env.useBrowserCache = true;
+env.backends.onnx.logLevel = 'error';   // hide benign EP-assignment warnings
+
+// q4f16 + shrunk embedding: int4 matmuls AND int4 lm_head, int8 input embedding
+// (untied + dequantized after the Gather), fp16 KV cache end-to-end
+// (config kv_cache_dtype=float16). ~424 MB — see scripts/export/shrink_embedding.py.
+const CONFIGS = [
+  { device: 'webgpu', dtype: 'q4f16' },
+  { device: 'wasm',   dtype: 'q4f16' },
+];
+
+const loader  = document.getElementById('loader');
+const appEl   = document.getElementById('app');
+const barEl   = document.getElementById('bar');
+const loadMsg = document.getElementById('loadmsg');
+const loadPct = document.getElementById('loadpct');
+const editor  = document.getElementById('editor');
+const out     = document.getElementById('out');
+const optsEl  = document.getElementById('options');
+const optsHint = document.getElementById('opts-hint');
+
+// How many ranked options to display (Tab always takes the first).
+const K = 6;
+
+const fmtMB = b => (b / 1e6).toFixed(0);
+function setPhase(msg, indeterminate = false) {
+  loadMsg.textContent = msg;
+  barEl.classList.toggle('indet', indeterminate);
+}
+function setBar(pct, detail = '') { barEl.classList.remove('indet'); barEl.style.width = pct + '%'; loadPct.textContent = detail; }
+function loadFailed(msg) { setPhase(''); barEl.style.width = '0%'; loadMsg.innerHTML = `<span class="bad">${msg}</span>`; }
+
+// We drive the model at the low level (AutoModelForCausalLM, not the
+// text-generation pipeline) so a suggestion is ONE forward pass that we RANK the
+// candidate validators from — the project's constrained-decoding backbone — rather
+// than a 16-step autoregressive free-generation we then snap. This is the port of
+// scripts/constrain/constrain.py::rank_completions to the browser.
+let model, tokenizer, vocab, FIM;
+
+// Aggregate transformers.js download progress across files into one bar. Once the
+// bytes are down, ONNX Runtime still has to build the inference session (parse the
+// graph, allocate, compile WebGPU kernels) — that phase emits no progress events,
+// so we switch to an indeterminate "initializing" state instead of a frozen 100%.
+function makeProgress() {
+  const files = new Map();
+  let initializing = false;
+  const toInit = () => {
+    if (initializing) return;
+    initializing = true;
+    setPhase('initializing model…', true);
+    loadPct.textContent = 'building the inference session';
+  };
+  return (e) => {
+    if (!e.file || initializing) return;          // once initializing, ignore stragglers
+    if (e.status === 'progress') {
+      files.set(e.file, { loaded: e.loaded || 0, total: e.total || 0 });
+      let loaded = 0, total = 0;
+      for (const f of files.values()) { loaded += f.loaded; total += f.total; }
+      const pct = total ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+      if (pct >= 100) toInit();                   // bytes down -> ORT builds the session
+      else setBar(pct, `downloading model · ${pct}% (${fmtMB(loaded)} / ${fmtMB(total)} MB)`);
+    } else if (e.status === 'done' && files.size === 0) {
+      // fully cached (files report 'done' with no progress events) — straight to init.
+      toInit();
+    }
+  };
+}
+
+async function init() {
+  try {
+    setPhase('loading vocabulary…', true);
+    // rvc_vocab.json is the one file we fetch by hand (not via from_pretrained), so
+    // resolve it for whichever host MODEL_ID points at — local dir or Hub resolve URL.
+    const vocabUrl = LOCAL
+      ? `./${MODEL_ID}/rvc_vocab.json`
+      : `https://huggingface.co/${MODEL_ID}/resolve/main/rvc_vocab.json`;
+    vocab = await fetch(vocabUrl, { cache: 'no-store' }).then(r => r.json());
+    FIM = vocab.fim;   // model's own sentinels (Qwen) — emitted by export_onnx.py
+    setPhase('loading tokenizer…', true);
+    tokenizer = await AutoTokenizer.from_pretrained(MODEL_ID);
+  } catch (e) {
+    loadFailed(`load failed: ${e.message || e}`);
+    throw e;
+  }
+  // Try each config; surface the real error from each so failures are visible.
+  for (const { device, dtype } of CONFIGS) {
+    try {
+      setPhase(`loading model (${device})…`);
+      setBar(0, '');
+      model = await AutoModelForCausalLM.from_pretrained(
+        MODEL_ID, { device, dtype, progress_callback: makeProgress() });
+      // Compile shaders / warm the kernels now so the first completion isn't janky.
+      setPhase(`warming up (${device})…`, true);
+      loadPct.textContent = device === 'webgpu' ? 'compiling WebGPU shaders' : '';
+      const w = tokenizer(`${FIM.prefix}v::${FIM.suffix}${FIM.middle}`, { add_special_tokens: false });
+      await model({ input_ids: w.input_ids, attention_mask: w.attention_mask });
+      // Ready — reveal the UI and rank whatever is already in the editor.
+      loader.style.display = 'none';
+      appEl.classList.add('ready');
+      editor.focus();
+      refresh();
+      return;
+    } catch (e) {
+      console.error(`[${device}/${dtype}] load failed:`, e);
+      model = null;
+      setPhase(`${device} unavailable — trying fallback…`);
+    }
+  }
+  loadFailed('all backends failed — see console (verbose ORT log).');
+}
+
+// Constrained-decoding backbone (Section 5), ranking form. Validity is FREE: a
+// completion is always a real validator from the canonical vocab. The model's job
+// is to RANK — pick the best next validator at the cursor. We do that with ONE
+// forward pass over the FIM prompt and read the next-token logits, exactly as
+// scripts/constrain/constrain.py::rank_completions does in Python.
+
+// Which vocabulary applies at the cursor, the partial identifier typed, and the
+// operator. The cursor sits right after the last `::` or `->` (with any typed
+// identifier chars after it). `::` -> builder vocab (v:: or nested v::not(v:: ),
+// `->` -> chain vocab. Inside an argument list (after `(`/`,`) there is no node
+// position, so we offer nothing until the user types a nested `v::`.
+function cursorContext(prefix) {
+  const partial = (/([A-Za-z_]\w*)$/.exec(prefix) || [, ''])[1];        // chars typed after the op
+  const before = prefix.slice(0, prefix.length - partial.length).trimEnd();
+  let op = null;
+  if (before.endsWith('::')) op = '::';
+  else if (before.endsWith('->')) op = '->';
+  if (!op) return { valid: false, partial: '', list: [], op: null };
+  return { valid: true, partial, list: op === '::' ? vocab.builder : vocab.chain, op };
+}
+
+// Candidate rules at (op, typed) and the token ids of each one's REMAINDER (the
+// part after what the user already typed). Cached per (op, typed) like the Python
+// Vocab.first_token_ids (constrain.py:50-63). A fully-typed remainder has [] ids.
+const candCache = new Map();
+function candidates(op, partial, list) {
+  const key = op + ' ' + partial;
+  let c = candCache.get(key);
+  if (c) return c;
+  c = [];
+  for (const name of list) {
+    if (!name.startsWith(partial)) continue;
+    const rem = name.slice(partial.length);
+    const ids = rem
+      ? Array.from(tokenizer(rem, { add_special_tokens: false }).input_ids.data, Number)
+      : [];
+    c.push({ name, ids });
+  }
+  candCache.set(key, c);
+  return c;
+}
+
+// Build {input_ids, attention_mask} int64 tensors from a numeric id array. The
+// decoder forward auto-derives position_ids and the empty KV cache (verified in
+// the transformers.js source), so a bare model(inputs) call is a clean prefill.
+function inputsFor(ids) {
+  return {
+    input_ids: new Tensor('int64', BigInt64Array.from(ids, BigInt), [1, ids.length]),
+    attention_mask: new Tensor('int64', BigInt64Array.from(ids, () => 1n), [1, ids.length]),
+  };
+}
+
+// This export returns float32 logits (Optimum casts the LM head back to fp32; only
+// the KV cache is fp16), so the reader below is a plain index. The fp16 path is a
+// safety net for exports that emit fp16 logits — Float16Array indexes as floats;
+// a raw Uint16Array of fp16 bits we decode.
+function half2float(h) {
+  const s = (h & 0x8000) ? -1 : 1, e = (h >> 10) & 0x1f, f = h & 0x3ff;
+  if (e === 0) return s * 6.103515625e-5 * (f / 1024);          // subnormal
+  if (e === 31) return f ? NaN : s * Infinity;
+  return s * Math.pow(2, e - 15) * (1 + f / 1024);
+}
+const logitReader = (data) =>
+  (data instanceof Uint16Array) ? (i) => half2float(data[i]) : (i) => data[i];
+
+// Mean-token log-prob refinement for a small group of candidates that share the
+// winning first token (the only case first-token logit can't separate — e.g.
+// key / keyOptional / keyExists / keySet). One prefill of prompt+remainder[:-1]
+// scores every remainder token: position promptLen-1+k predicts rem[k].
+async function tieBreak(promptIds, V, group) {
+  const P = promptIds.length;
+  let win = group[0], best = -Infinity;
+  for (const c of group) {
+    const ids = c.ids;
+    const feed = ids.length > 1 ? promptIds.concat(ids.slice(0, -1)) : promptIds;
+    const out = await model(inputsFor(feed));
+    const val = logitReader(out.logits.data);
+    let lp = 0;
+    for (let k = 0; k < ids.length; k++) {
+      const rb = (P - 1 + k) * V;                 // row predicting rem[k]
+      let mx = -Infinity;
+      for (let i = 0; i < V; i++) { const v = val(rb + i); if (v > mx) mx = v; }
+      let sum = 0;
+      for (let i = 0; i < V; i++) sum += Math.exp(val(rb + i) - mx);
+      lp += val(rb + ids[k]) - mx - Math.log(sum);
+    }
+    const mean = lp / ids.length;
+    if (mean > best) { best = mean; win = c; }
+  }
+  return win;
+}
+
+// Rank the valid next validators with ONE forward pass. Returns the typed partial
+// plus up to K options { name, ghost, needsArgs }, the winner first. Off-node -> [].
+async function rank(prefix, suffix) {
+  const { valid, partial, list, op } = cursorContext(prefix);
+  if (!valid) return { partial: '', items: [] };
+  const cands = candidates(op, partial, list);
+  if (!cands.length) return { partial, items: [] };
+
+  const promptIds = Array.from(
+    tokenizer(`${FIM.prefix}${prefix}${FIM.suffix}${suffix}${FIM.middle}`,
+              { add_special_tokens: false }).input_ids.data, Number);
+  const out = await model(inputsFor(promptIds));
+  const [, S, V] = out.logits.dims;             // [batch, seq, vocab]
+  const val = logitReader(out.logits.data);
+  const base = (S - 1) * V;                      // last-position logits row
+
+  // Rank by the first-remainder-token logit (argmax-invariant — no softmax needed).
+  // A fully-typed remainder ([] ids) ranks top (Infinity).
+  const scored = cands
+    .map((c) => ({ c, s: c.ids.length === 0 ? Infinity : val(base + c.ids[0]) }))
+    .sort((a, b) => b.s - a.s);
+  let winner = scored[0].c;
+
+  // Bounded tie-break whenever >=2 candidates share the WINNING first token — even
+  // with nothing typed. This is the one case a first-token logit cannot separate:
+  // `not` / `notBlank` / `notEmpty` all start with the same `not` token (and `not`
+  // tokenizes as a prefix of `notBlank`), so ranking by first token alone leaves
+  // bare `not()` tied with the idiomatic `notBlank()` and vocab order decides. The
+  // mean remainder log-prob picks the rule the model actually prefers (notBlank over
+  // a bare not). Costs <=4 extra forward passes, and only fires on a real collision.
+  if (winner.ids.length) {
+    const tied = scored.filter((x) => x.c.ids.length && x.c.ids[0] === winner.ids[0]).map((x) => x.c);
+    if (tied.length >= 2) {
+      try { winner = await tieBreak(promptIds, V, tied.slice(0, 4)); }
+      catch (e) { console.error('tie-break failed (keeping prefilter top):', e); }
+    }
+  }
+
+  // Winner first, then the rest by first-token logit; cap at K.
+  const ordered = [winner, ...scored.map((x) => x.c).filter((c) => c !== winner)].slice(0, K);
+  const items = ordered.map((c) => ({
+    name: c.name,
+    ghost: c.name.slice(partial.length),
+    needsArgs: !!(vocab.needs_args && vocab.needs_args.includes(c.name)),
+  }));
+  return { partial, items };
+}
+
+let debounce, reqSeq = 0;
+
+const esc = s => s.replace(/[&<>]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+
+function showGhost(prefix, gen, suffix) {
+  out.innerHTML = `<span class="ok">${esc(prefix)}</span>` +
+                  `<span id="ghost">${esc(gen)}</span>` +
+                  `<span>${esc(suffix)}</span>`;
+  editor.dataset.suggestion = gen;
+}
+
+// The currently displayed ranked set, which one is selected, and the editor
+// prefix/suffix the ghost is drawn against. Arrow keys move `selected`; Tab accepts
+// it. The model still RANKS the whole valid set — selection just picks which ranked
+// option to complete, defaulting to the winner (index 0).
+let current = { items: [], selected: 0, prefix: '', suffix: '' };
+
+// Render the ranked options, highlighting the selected one and pinning the Tab badge
+// to it. The rest stay visible to show the model ranked the whole valid set.
+function renderOptions(items, selected = 0) {
+  if (!items || !items.length) { optsEl.innerHTML = ''; optsHint.textContent = ''; return; }
+  optsHint.textContent = items.length > 1
+    ? 'ranked options — ↑/↓ to pick, Tab to accept:'
+    : 'top option — Tab to accept:';
+  optsEl.innerHTML = items.map((it, i) => {
+    const disp = it.needsArgs ? `${it.name}(…)` : `${it.name}()`;
+    const tab = i === selected ? '<span class="tab">Tab</span>' : '';
+    return `<div class="opt${i === selected ? ' sel' : ''}" data-i="${i}">` +
+           `<span class="rank">${i + 1}</span>` +
+           `<span class="name">${esc(disp)}</span>${tab}</div>`;
+  }).join('');
+}
+
+// Point the selection at `idx` (clamped): redraw the ghost as that option's
+// completion and re-highlight the list. Used by the arrow keys and option clicks.
+function selectOption(idx) {
+  if (!current.items.length) return;
+  current.selected = Math.max(0, Math.min(current.items.length - 1, idx));
+  const it = current.items[current.selected];
+  showGhost(current.prefix, it.ghost, current.suffix);
+  renderOptions(current.items, current.selected);
+}
+
+// One forward pass ranks the options. A monotonic request id discards any result
+// that a newer keystroke has superseded — so fast typing never flickers stale ghosts
+// (the single forward is atomic; there is no generate loop to interrupt).
+async function runModelRank() {
+  if (!model) return;
+  const myId = ++reqSeq;
+  const pos = editor.selectionStart;
+  const prefix = editor.value.slice(0, pos);
+  const suffix = editor.value.slice(pos);
+  let res = { partial: '', items: [] };
+  try { res = await rank(prefix, suffix); }
+  catch (e) { console.error('rank failed:', e); }
+  if (myId !== reqSeq) return;                  // a newer keystroke won — drop this result
+  // New ranking — selection resets to the winner (index 0).
+  current = { items: res.items, selected: 0, prefix, suffix };
+  showGhost(prefix, res.items[0] ? res.items[0].ghost : '', suffix);
+  renderOptions(res.items, 0);
+}
+
+// Debounce keystrokes (coalesce, don't drop) and skip ranking only where a
+// completion is meaningless — mid-arguments, not at a `::`/`->` node boundary.
+function refresh() {
+  clearTimeout(debounce);
+  const pos = editor.selectionStart;
+  const prefix = editor.value.slice(0, pos);
+  if (!cursorContext(prefix).valid) {
+    current = { items: [], selected: 0, prefix, suffix: editor.value.slice(pos) };
+    showGhost(prefix, '', editor.value.slice(pos));
+    renderOptions([]);
+    return;
+  }
+  debounce = setTimeout(runModelRank, 90);
+}
+
+editor.addEventListener('input', refresh);
+editor.addEventListener('click', refresh);   // cursor move via mouse
+// Horizontal cursor moves change the completion context, so re-rank on them. Up/Down
+// are handled in keydown (they move the option selection, not the cursor) when there
+// are options to navigate, so don't re-rank — that would reset the selection.
+editor.addEventListener('keyup', e => {
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') refresh();
+  else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && current.items.length <= 1) refresh();
+});
+
+// Click an option to select it (and accept on the click, like an IDE popup).
+optsEl.addEventListener('click', (e) => {
+  const row = e.target.closest('.opt');
+  if (!row) return;
+  selectOption(Number(row.dataset.i));
+  acceptSuggestion();
+  editor.focus();
+});
+// Accept the suggested node, scaffolding by arity AND by whether we're appending at
+// the end of the chain or INSERTING into the middle of one (FIM edit). Insert is
+// detected when the text right of the cursor already continues the chain — it starts
+// with `->`/`::` (a following node) or `)` (we're inside a wrapper like not()/key()).
+//   append, no-arg  email()      -> `name()->`  cursor at end (chain grows)
+//   append, arg     length(…)    -> `name(`     cursor after `(`, paren left open
+//   insert, no-arg  …->|->next() -> `name()`    cursor after node, NO added `->`
+//                                                 (the right neighbour's `->` is there)
+//   insert, arg     …->|->next() -> `name()`    cursor BETWEEN the parens, NO `->`
+// The insert forms keep parens balanced so the right neighbour isn't swallowed and no
+// duplicate `->` is produced.
+function acceptSuggestion() {
+  const sug = editor.dataset.suggestion;
+  if (!sug) return;
+  const pos = editor.selectionStart;
+  const prefix = editor.value.slice(0, pos);
+  const after = editor.value.slice(pos);       // text to the RIGHT of the cursor
+  const partial = (/([A-Za-z_]\w*)$/.exec(prefix) || [, ''])[1];
+  const fullName = partial + sug;              // the complete rule identifier
+  const needsArgs = vocab.needs_args && vocab.needs_args.includes(fullName);
+  const isInsert = /^\s*(->|::|\))/.test(after);
+  let insert, caret;
+  if (isInsert) {
+    insert = `${sug}()`;                       // closed parens (balanced mid-chain)
+    caret = needsArgs ? pos + sug.length + 1   // arg-rule: cursor between the parens
+                      : pos + insert.length;   // no-arg: cursor after the node
+  } else {
+    insert = needsArgs ? `${sug}(` : `${sug}()->`;
+    caret = pos + insert.length;
+  }
+  editor.value = prefix + insert + after;
+  editor.selectionStart = editor.selectionEnd = caret;
+  editor.dataset.suggestion = '';
+  out.textContent = '';
+  refresh();   // append no-arg -> suggest next node; arg / insert -> cursor in place
+}
+
+// Up/Down move the selection through the ranked options (when there's more than one)
+// instead of moving the textarea cursor. Tab (and Ctrl-Space) accept the SELECTED
+// option; we preventDefault on Tab so it never jumps focus to the browser chrome, and
+// with no suggestion Tab is simply swallowed.
+editor.addEventListener('keydown', (e) => {
+  if ((e.key === 'ArrowDown' || e.key === 'ArrowUp') && current.items.length > 1) {
+    e.preventDefault();
+    selectOption(current.selected + (e.key === 'ArrowDown' ? 1 : -1));
+    return;
+  }
+  const accept = e.key === 'Tab' || (e.key === ' ' && e.ctrlKey);
+  if (!accept) return;
+  if (editor.dataset.suggestion) { e.preventDefault(); acceptSuggestion(); }
+  else if (e.key === 'Tab') { e.preventDefault(); }
+});
+
+init();
+</script>
+</body>
+</html>

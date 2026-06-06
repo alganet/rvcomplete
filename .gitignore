@@ -1,0 +1,29 @@
+# Pinned upstream checkout — reproducible via the clone command in README.md
+/data/raw/Validation/
+
+# Generated / regenerable data artifacts
+/data/raw/chains.jsonl
+/data/fim/
+/data/generated/
+/data/coverage/
+/data/symbols/
+/data/dataset/
+
+# Python ML environment (Section 4)
+/.venv/
+__pycache__/
+*.pyc
+
+# Training runs (LoRA adapters, merged weights) and the exported browser model —
+# all regenerable via train_qlora.py / export_onnx.py.
+/runs/
+/demo/model*/
+
+# Logs and regenerable eval reports
+/data/*.log
+/data/eval_*.json
+
+# Never commit credentials
+*.key
+*secret*
+.env

@@ -1,0 +1,12 @@
+{
+  "model": "Qwen/Qwen2.5-Coder-0.5B",
+  "n": 100,
+  "next_rule_accuracy_pct": 21.0,
+  "hallucination_rate_pct": 47.0,
+  "php_valid_pct": 29.0,
+  "per_kind_rule_accuracy": {
+    "name": 20.5,
+    "name_args": 17.9,
+    "to_end": 27.3
+  }
+}

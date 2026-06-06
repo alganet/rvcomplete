@@ -1,0 +1,16 @@
+# ML stack for QLoRA training on the GTX 1060 (Pascal, CC 6.1), Python 3.10.
+#
+# torch is installed separately from the CUDA 12.1 wheel index (see setup_env.sh):
+# cu121 wheels include sm_61 (Pascal) kernels and run under the local CUDA 13 driver
+# via backward compatibility. bitsandbytes NF4/FP4 needs only CC >= 6.0, so QLoRA
+# works on this card; LLM.int8() does NOT (needs CC >= 7.5) and is avoided.
+transformers==4.44.2
+peft==0.13.2
+accelerate==0.34.2
+bitsandbytes==0.43.3
+datasets==3.0.1
+sentencepiece==0.2.0
+# Export (Section 6)
+optimum[onnxruntime]==1.22.0
+onnx==1.16.2
+onnxruntime==1.19.2
